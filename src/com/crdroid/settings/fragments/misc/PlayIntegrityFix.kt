@@ -31,6 +31,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
 import java.nio.charset.StandardCharsets
 import java.text.DateFormat
 import java.text.SimpleDateFormat
@@ -54,12 +56,20 @@ class PlayIntegrityFix : SettingsPreferenceFragment() {
         if (result.resultCode != Activity.RESULT_OK) return@registerForActivityResult
         result.data?.data?.let { uri ->
             try {
-                val content = requireContext().contentResolver.openInputStream(uri)?.use {
-                    it.readBytes().toString(StandardCharsets.UTF_8)
-                } ?: ""
+                val bytes = requireContext().contentResolver.openInputStream(uri)?.use {
+                    it.readNBytes(MAX_IMPORT_BYTES + 1)
+                } ?: ByteArray(0)
+                require(bytes.size <= MAX_IMPORT_BYTES) { getString(R.string.pif_file_too_large) }
+                // Strict decode so binary files are refused.
+                val content = try {
+                    StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
+                } catch (_: CharacterCodingException) {
+                    throw IllegalArgumentException(getString(R.string.pif_not_a_config))
+                }
                 val normalized = normalizePifPayload(content)
                 val fingerprint = JSONObject(normalized).optString("FINGERPRINT")
-                require(fingerprint.isEmpty() || isValidFingerprint(fingerprint)) {
+                require(fingerprint.isNotEmpty()) { getString(R.string.pif_not_a_config) }
+                require(isValidFingerprint(fingerprint)) {
                     getString(R.string.pif_invalid_fingerprint)
                 }
                 writeConfig(normalized)
@@ -76,11 +86,14 @@ class PlayIntegrityFix : SettingsPreferenceFragment() {
 
     private val actions = object : PifActions {
         override fun onFetch() {
-            ui.dialog = PifDialog.Channel
+            ui.dialog = PifDialog.Channel(PifAutoRefresh.lastChannel(requireContext()).ordinal)
         }
 
-        override fun onPickChannel(canary: Boolean) =
-            fetchDevices(if (canary) PifChannel.CANARY else PifChannel.LATEST_RELEASE)
+        override fun onPickChannel(canary: Boolean) {
+            val channel = if (canary) PifChannel.CANARY else PifChannel.LATEST_RELEASE
+            PifAutoRefresh.setLastChannel(requireContext(), channel)
+            fetchDevices(channel)
+        }
 
         override fun onPickDevice(index: Int) {
             pickerDevices.getOrNull(index)?.let { generateAndSave(it) }
@@ -277,7 +290,9 @@ class PlayIntegrityFix : SettingsPreferenceFragment() {
     }
 
     private fun writeConfig(json: String) {
-        Settings.Secure.putString(requireContext().contentResolver, PIF_CONFIG_KEY, json)
+        check(Settings.Secure.putString(requireContext().contentResolver, PIF_CONFIG_KEY, json)) {
+            getString(R.string.pif_write_failed)
+        }
         refreshStatus()
     }
 
@@ -337,7 +352,12 @@ class PlayIntegrityFix : SettingsPreferenceFragment() {
                         val current = list.devices.indexOfFirst { it.device == ui.config["DEVICE"] }
                             .takeIf { it >= 0 }
                             ?: list.devices.indexOfFirst { it.device in suggested }
-                        ui.dialog = PifDialog.DevicePicker(names, current)
+                        val subtitle = list.version?.let {
+                            if (list.qpr > 0) getString(R.string.pif_android_version_qpr, it, list.qpr)
+                            else getString(R.string.pif_android_version, it)
+                        }
+                            ?: getString(R.string.pif_android_canary).takeIf { channel == PifChannel.CANARY }
+                        ui.dialog = PifDialog.DevicePicker(names, current, subtitle)
                     }
                 }
             } catch (e: CancellationException) {
@@ -393,6 +413,7 @@ class PlayIntegrityFix : SettingsPreferenceFragment() {
 
     companion object {
         private const val TAG = "PlayIntegrityFix"
+        private const val MAX_IMPORT_BYTES = 64 * 1024
         internal const val PIF_CONFIG_KEY = "spoof_pif_config"
         internal const val PIF_CONFIG_NAME = "pif.json"
         private const val PHOTOS_KEY = "spoof_pif_photos"
